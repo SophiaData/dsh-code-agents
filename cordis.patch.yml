@@ -1,0 +1,24 @@
+# First-class local Codex and Antigravity agent presets.
+- insert:
+    - id: preset-codex
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: codex
+        name: Codex
+        description: Use the local Codex CLI as the complete agent runtime inside DSH.
+        order: 20
+        plugins:
+          - id: codex-agent-route
+            name: '@sophiadata-ai/dsh-code-agents/route-codex'
+    - id: preset-agy
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: agy
+        name: Antigravity
+        description: Use the local Antigravity CLI as the complete agent runtime inside DSH.
+        order: 30
+        plugins:
+          - id: agy-agent-route
+            name: '@sophiadata-ai/dsh-code-agents/route-agy'
+    - id: llm-code-agents
+      name: '@sophiadata-ai/dsh-code-agents'
