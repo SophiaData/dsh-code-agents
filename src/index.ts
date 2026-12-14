@@ -6,7 +6,7 @@ import type {} from '@deepseek-ai/dsh-host-webserver'
 import type {} from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-subprocess'
 import type {} from '@deepseek-ai/dsh-user-approval'
-import { CodeAgentsAdapter, PROVIDER_IDS } from './runtime.ts'
+import { CodeAgentsAdapter, providerFor, PROVIDER_IDS } from './runtime.ts'
 import { registerUsageRoute } from './usage.ts'
 
 export const name = 'llm-code-agents'
@@ -27,7 +27,7 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     config.codexPath ? Promise.resolve(config.codexPath) : ctx.subprocess.resolveExecutable('codex').catch(() => undefined),
     config.agyPath ? Promise.resolve(config.agyPath) : ctx.subprocess.resolveExecutable('agy').catch(() => undefined),
   ])
-  const available = [codex === undefined ? undefined : 'codex', agy === undefined ? undefined : 'agy'].filter((value): value is typeof PROVIDER_IDS[number] => value !== undefined)
+  const available = [codex === undefined ? undefined : providerFor('codex'), agy === undefined ? undefined : providerFor('agy')].filter((value): value is typeof PROVIDER_IDS[number] => value !== undefined)
   if (available.length === 0) throw new Error('dsh-code-agents: neither codex nor agy CLI is available')
   const adapter = new CodeAgentsAdapter(ctx, {
     ...(codex === undefined ? {} : { codex }),

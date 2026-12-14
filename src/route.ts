@@ -1,7 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry'
-import { PRESET_IDS, PROVIDER_IDS, type Backend } from './runtime.ts'
+import { PRESET_IDS, providerFor, type Backend } from './runtime.ts'
 
 export const name = 'code-agents-preset-route'
 export const inject = ['agents', 'agentPresets']
@@ -28,8 +28,9 @@ export function apply(ctx: Context, config: Config = {}): void {
     const backend = preset as Backend
     const current = control(agent)?.current()
     const model = selectedFor(backend, config)
-    if (current?.provider === backend && current.model === model) return
-    control(agent)?.select({ provider: backend, model })
+    const provider = providerFor(backend)
+    if (current?.provider === provider && current.model === model) return
+    control(agent)?.select({ provider: providerFor(backend), model })
   }
   ctx.on('agent/created', ({ agent }) => { sync(agent); return undefined })
   ctx.on('agent/request', async ({ agent }, next) => {
@@ -39,6 +40,6 @@ export function apply(ctx: Context, config: Config = {}): void {
     const backend = preset as Backend
     const selected = selectedFor(backend, config)
     if (control(agent) !== undefined) return upstream
-    return { ...upstream, provider: backend, model: selected }
+    return { ...upstream, provider: providerFor(backend), model: selected }
   })
 }

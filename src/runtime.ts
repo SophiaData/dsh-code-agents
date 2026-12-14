@@ -9,8 +9,10 @@ import { JsonLineProcess, type RpcInbound } from './wire.ts'
 import { runProbe } from './probe.ts'
 
 export type Backend = 'codex' | 'agy'
-export const PROVIDER_IDS = ['codex', 'agy'] as const
+export const PROVIDER_IDS = ['dsh-codex', 'dsh-agy'] as const
 export const PRESET_IDS = ['codex', 'agy'] as const
+export function providerFor(backend: Backend): typeof PROVIDER_IDS[number] { return backend === 'codex' ? 'dsh-codex' : 'dsh-agy' }
+export function backendFor(provider: string): Backend | undefined { return provider === 'dsh-codex' ? 'codex' : provider === 'dsh-agy' ? 'agy' : undefined }
 
 const NO_RETRY: ResolvedRetryPolicy = Object.freeze({ mode: 'normal', maxRetries: 0, retryableCodes: Object.freeze([]), initialDelayMs: 500, maxDelayMs: 10_000, jitterRatio: 0.1 })
 
@@ -328,12 +330,13 @@ export class CodeAgentsAdapter extends LlmAdapter {
   readonly #agents = new Map<string, SessionState>()
   constructor(ctx: Context, executables: Partial<Record<Backend, string>>) { super(); this.#ctx = ctx; this.#executables = executables }
 
-  providerInfo(provider: string): LlmProviderInfo { return { id: provider, name: provider === 'codex' ? 'Codex CLI' : 'Antigravity CLI' } }
+  providerInfo(provider: string): LlmProviderInfo { return { id: provider, name: provider === 'dsh-codex' ? 'Codex CLI' : 'Antigravity CLI' } }
   providerRetryPolicy(): ResolvedRetryPolicy { return NO_RETRY }
   async listModels(provider: string): Promise<readonly LlmModelInfo[]> {
-    const executable = this.#executables[provider as Backend]
+    const backend = backendFor(provider)
+    const executable = backend === undefined ? undefined : this.#executables[backend]
     if (executable === undefined) return []
-    if (provider === 'agy') {
+    if (backend === 'agy') {
       const result = await runProbe(this.#ctx.subprocess, [executable, 'models'], this.#cwdForProbe())
       return result.stdout.split(/\r?\n/).map(line => line.trim()).filter(Boolean).flatMap(line => {
         const [rawId, ...name] = line.split(/\s{2,}/)
@@ -373,8 +376,8 @@ export class CodeAgentsAdapter extends LlmAdapter {
   }
 
   async *stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
-    const backend = options.provider as Backend
-    if (!PROVIDER_IDS.includes(backend)) throw new Error(`code-agents: unsupported provider ${options.provider}`)
+    const backend = backendFor(options.provider)
+    if (backend === undefined) throw new Error(`code-agents: unsupported provider ${options.provider}`)
     const agent = this.#ctx.agents.currentInitiator() ?? (options.sessionId === undefined ? undefined : this.#ctx.agents.get(options.sessionId))
     if (agent === undefined) throw new Error('code-agents: model request has no owning agent')
     const cwd = this.#cwd(agent)
