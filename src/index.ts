@@ -2,12 +2,15 @@ import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import type {} from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry'
+import type {} from '@deepseek-ai/dsh-host-webserver'
 import type {} from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-subprocess'
+import type {} from '@deepseek-ai/dsh-user-approval'
 import { CodeAgentsAdapter, PROVIDER_IDS } from './runtime.ts'
+import { registerUsageRoute } from './usage.ts'
 
 export const name = 'llm-code-agents'
-export const inject = ['llm', 'agents', 'subprocess', 'agentPresets']
+export const inject = ['llm', 'agents', 'subprocess', 'agentPresets', 'approval']
 
 export interface Config {
   codexPath?: string
@@ -31,6 +34,10 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
     ...(agy === undefined ? {} : { agy }),
   })
   const dispose = ctx.llm.registerAdapter(available, adapter)
+  await registerUsageRoute(ctx, {
+    ...(codex === undefined ? {} : { codex }),
+    ...(agy === undefined ? {} : { agy }),
+  })
   ctx.on('agent/disposed', async ({ agent }) => { await adapter.disposeAgent(agent.id as string) })
   ctx.effect(() => async () => { dispose(); await adapter.close() }, 'dsh-code-agents: runtime')
 }

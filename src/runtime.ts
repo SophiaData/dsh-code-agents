@@ -1,9 +1,12 @@
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { GenerateOptions, LlmModelInfo, LlmProviderInfo, LlmResolvedModelInfo, PreparedAdapterCall, ResolvedRetryPolicy, StreamChunk } from '@deepseek-ai/dsh-llm'
+import type { ApprovalOutcome } from '@deepseek-ai/dsh-user-approval'
+import type { GenerateOptions, LlmModelInfo, LlmProviderInfo, LlmResolvedModelInfo, PreparedAdapterCall, ResolvedRetryPolicy, StreamChunk, TokenUsage } from '@deepseek-ai/dsh-llm'
 import { LlmAdapter } from '@deepseek-ai/dsh-llm'
+import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { Context } from '@deepseek-ai/cordis'
 import type { SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
 import { JsonLineProcess, type RpcInbound } from './wire.ts'
+import { runProbe } from './probe.ts'
 
 export type Backend = 'codex' | 'agy'
 export const PROVIDER_IDS = ['codex', 'agy'] as const
@@ -37,6 +40,18 @@ function newestPrompt(messages: GenerateOptions['messages']): string {
 }
 function asString(value: unknown): string | undefined { return typeof value === 'string' ? value : undefined }
 
+type ObservedBlock =
+  | { type: 'reasoning'; text: string }
+  | { type: 'tool'; id: string; name: string; arguments: string }
+
+function tokenUsage(value: unknown): TokenUsage | undefined {
+  if (!isRecord(value)) return undefined
+  const inputTokens = typeof value.input_tokens === 'number' ? value.input_tokens : typeof value.inputTokens === 'number' ? value.inputTokens : undefined
+  const outputTokens = typeof value.output_tokens === 'number' ? value.output_tokens : typeof value.outputTokens === 'number' ? value.outputTokens : undefined
+  if (inputTokens === undefined && outputTokens === undefined) return undefined
+  return { inputTokens: inputTokens ?? 0, outputTokens: outputTokens ?? 0 }
+}
+
 function runtimeArgs(backend: Backend): string[] {
   return backend === 'codex' ? ['app-server'] : ['--input-format', 'stream-json', '--output-format', 'stream-json']
 }
@@ -44,6 +59,8 @@ function runtimeArgs(backend: Backend): string[] {
 class BackendSession {
   readonly #backend: Backend
   readonly #cwd: string
+  readonly #agent: Agent
+  readonly #approval: { request(req: { agent: Agent; toolName: string; reason?: string; signal?: AbortSignal }): Promise<ApprovalOutcome> }
   readonly #process: JsonLineProcess
   #threadId?: string
   #turnId: string | undefined
@@ -53,10 +70,16 @@ class BackendSession {
   #completion: { resolve: () => void; reject: (error: Error) => void } | undefined
   #terminalOutcome: { failed: boolean } | undefined
   #agyInit: unknown
+  #blockIndex = 0
+  #toolBlocks = new Map<string, { index: number; name: string; args: string }>()
+  #observed: ObservedBlock[] = []
+  #usage: TokenUsage | undefined
 
-  constructor(ctx: Context, backend: Backend, cwd: string, executable: string, onExit: () => void) {
+  constructor(ctx: Context, backend: Backend, agent: Agent, cwd: string, executable: string, onExit: () => void) {
     this.#backend = backend
+    this.#agent = agent
     this.#cwd = cwd
+    this.#approval = ctx.approval
     this.#process = new JsonLineProcess(ctx.subprocess, [executable, ...runtimeArgs(backend)], cwd)
     this.#process.onInbound(message => {
       if (message.method === 'agy/event' && isRecord(message.params) && message.params.event === 'init') this.#agyInit = message.params
@@ -93,10 +116,13 @@ class BackendSession {
     })
   }
 
-  async *prompt(prompt: string, signal: AbortSignal | undefined): AsyncGenerator<StreamChunk> {
+  async *prompt(prompt: string, signal: AbortSignal | undefined, model = 'default', reasoningEffort?: string): AsyncGenerator<StreamChunk> {
     await this.start()
     if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new Error('aborted')
     const chunks: string[] = []
+    this.#observed = []
+    this.#usage = undefined
+    this.#toolBlocks.clear()
     const unsubscribe = this.#process.onInbound(message => this.#handleInbound(message, chunks))
     const abort = () => { void this.#interrupt() }
     signal?.addEventListener('abort', abort, { once: true })
@@ -110,7 +136,7 @@ class BackendSession {
         let complete!: () => void
         const completion = new Promise<void>((resolve, reject) => { complete = resolve; this.#completion = { resolve, reject } })
         completion.catch(() => undefined)
-        const response = await this.#process.request('turn/start', { threadId: this.#threadId, input: [{ type: 'text', text: prompt }] })
+        const response = await this.#process.request('turn/start', { threadId: this.#threadId, input: [{ type: 'text', text: prompt }], ...(model === 'default' ? {} : { model }), ...(reasoningEffort === undefined ? {} : { effort: reasoningEffort }) })
         this.#turnId = this.#extractId(response, 'turn')
         if (signal?.aborted) { await this.#interrupt(); throw signal.reason instanceof Error ? signal.reason : new Error('aborted') }
         const terminal = this.#takeTerminalOutcome()
@@ -134,12 +160,25 @@ class BackendSession {
         if (fromResponse !== undefined) chunks.push(fromResponse)
       }
       const text = chunks.join('')
+      for (const block of this.#observed) {
+        const index = this.#nextTextBlock++
+        if (block.type === 'reasoning') {
+          yield { type: 'block-start', index, blockType: 'reasoning' }
+          yield { type: 'reasoning-delta', index, text: block.text }
+          yield { type: 'block-end', index, block: { type: 'reasoning', text: block.text } }
+        } else {
+          yield { type: 'block-start', index, blockType: 'tool-call' }
+          yield { type: 'tool-call-delta', index, id: ToolCallId(block.id), name: block.name, argumentsDelta: block.arguments }
+          yield { type: 'block-end', index, block: { type: 'tool-call', id: ToolCallId(block.id), name: block.name, arguments: block.arguments } }
+        }
+      }
       if (text.length > 0) {
         const index = this.#nextTextBlock++
         yield { type: 'block-start', index, blockType: 'text' }
         yield { type: 'text-delta', index, text }
         yield { type: 'block-end', index, block: { type: 'text', text } }
       }
+      if (this.#usage !== undefined) yield { type: 'usage', usage: this.#usage }
       yield { type: 'finish', reason: { kind: 'stop' } }
     } finally {
       signal?.removeEventListener('abort', abort)
@@ -195,6 +234,15 @@ class BackendSession {
           const kind = asString(step.step_type)
           const text = asString(step.text_delta)
           if (kind === 'agent_response' && text !== undefined) chunks.push(text)
+          if ((kind === 'thought' || kind === 'reasoning') && text !== undefined) this.#observed.push({ type: 'reasoning', text })
+          if (kind === 'tool') {
+            const toolInfo = isRecord(step.tool_info) ? step.tool_info : {}
+            const id = String(step.step_index ?? this.#observed.length)
+            const name = asString(step.tool_name) ?? asString(toolInfo.name) ?? 'tool'
+            if (step.state === 'ACTIVE') this.#observed.push({ type: 'tool', id, name, arguments: JSON.stringify(toolInfo.parameters ?? {}) })
+          }
+          const usage = tokenUsage(step.usage)
+          if (usage !== undefined) this.#usage = usage
         }
         if (event.event !== 'result' || !isRecord(event.result)) return
         off()
@@ -210,6 +258,24 @@ class BackendSession {
       this.#terminalOutcome = { failed }
       if (failed) this.#completion?.reject(new Error('code-agents turn failed'))
       else this.#completion?.resolve()
+      return
+    }
+    if (message.method === 'item/reasoning/summaryTextDelta' || message.method === 'item/reasoning/textDelta' || message.method === 'item/plan/delta') {
+      const text = textOf(message.params)
+      if (text !== undefined) this.#observed.push({ type: 'reasoning', text })
+      return
+    }
+    if (message.method === 'item/commandExecution/outputDelta' || message.method === 'item/fileChange/outputDelta' || message.method === 'item/mcpToolCall/progress') {
+      const params = isRecord(message.params) ? message.params : {}
+      const id = asString(params.itemId) ?? `tool:${this.#observed.length}`
+      const name = message.method.includes('commandExecution') ? 'command' : message.method.includes('fileChange') ? 'file-change' : 'mcp-tool'
+      const text = textOf(params) ?? asString(params.message) ?? ''
+      this.#observed.push({ type: 'tool', id, name, arguments: text })
+      return
+    }
+    if (message.method === 'account/rateLimits/updated') {
+      const usage = tokenUsage(message.params)
+      if (usage !== undefined) this.#usage = usage
       return
     }
     if (message.method === 'session/update') {
@@ -228,7 +294,12 @@ class BackendSession {
         return
       }
       if (message.method === 'item/commandExecution/requestApproval' || message.method === 'item/fileChange/requestApproval') {
-        this.#process.respond(message.id, { decision: 'decline' })
+        const params = isRecord(message.params) ? message.params : {}
+        const toolName = message.method.includes('fileChange') ? 'Codex file change' : 'Codex command'
+        const reason = textOf(params.command) ?? textOf(params.reason)
+        void this.#approval.request({ agent: this.#agent, toolName, ...(reason === undefined ? {} : { reason }) }).then(outcome => {
+          this.#process.respond(message.id!, { decision: outcome === 'allowed-once' ? 'accept' : 'decline' })
+        }).catch(() => { this.#process.respond(message.id!, { decision: 'decline' }) })
         return
       }
       this.#process.respondError(message.id, -32601, `Unsupported upstream request: ${message.method}`)
@@ -260,10 +331,42 @@ export class CodeAgentsAdapter extends LlmAdapter {
   providerInfo(provider: string): LlmProviderInfo { return { id: provider, name: provider === 'codex' ? 'Codex CLI' : 'Antigravity CLI' } }
   providerRetryPolicy(): ResolvedRetryPolicy { return NO_RETRY }
   async listModels(provider: string): Promise<readonly LlmModelInfo[]> {
-    return [{ provider, id: 'default', name: provider === 'codex' ? 'Codex default' : 'Antigravity default', inputModalities: ['text'] }]
+    const executable = this.#executables[provider as Backend]
+    if (executable === undefined) return []
+    if (provider === 'agy') {
+      const result = await runProbe(this.#ctx.subprocess, [executable, 'models'], this.#cwdForProbe())
+      return result.stdout.split(/\r?\n/).map(line => line.trim()).filter(Boolean).flatMap(line => {
+        const [rawId, ...name] = line.split(/\s{2,}/)
+        const id = rawId?.trim()
+        if (!id) return []
+        return [{ provider, id, name: name.join('  ').trim() || id, inputModalities: ['text'] as const }]
+      })
+    }
+    const appServer = new JsonLineProcess(this.#ctx.subprocess, [executable, 'app-server'], this.#cwdForProbe())
+    try {
+      await appServer.start()
+      await appServer.request('initialize', { clientInfo: { name: 'dsh-code-agents', version: '0.1.0' }, capabilities: { experimentalApi: true } })
+      appServer.notify('initialized', {})
+      const result = await appServer.request('model/list', { limit: 100, includeHidden: false })
+      const data = isRecord(result) && Array.isArray(result.data) ? result.data : []
+      return data.filter(isRecord).flatMap(source => {
+        const id = asString(source.model) ?? asString(source.id)
+        if (id === undefined || source.hidden === true) return []
+        const efforts = Array.isArray(source.supportedReasoningEfforts) ? source.supportedReasoningEfforts.filter(isRecord).flatMap(effort => {
+          const effortId = asString(effort.reasoningEffort)
+          return effortId === undefined ? [] : [{ id: effortId, name: effortId, description: asString(effort.description) }]
+        }) : []
+        return [{ provider, id, name: asString(source.displayName) ?? id, description: asString(source.description), inputModalities: Array.isArray(source.inputModalities) ? source.inputModalities.filter((x): x is 'text' | 'image' => x === 'text' || x === 'image') : ['text'], ...(efforts.length === 0 ? {} : { reasoning: { efforts, defaultEffort: asString(source.defaultReasoningEffort) } }) } as LlmModelInfo]
+      })
+    } finally { await appServer.close().catch(() => undefined) }
   }
+
+  #cwdForProbe(): string { return process.cwd() }
   async resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
-    return { provider, id: model || 'default', name: this.providerInfo(provider).name, inputModalities: ['text'] }
+    const entries = await this.listModels(provider)
+    const selected = entries.find(entry => entry.id === model) ?? entries[0]
+    if (selected === undefined) return { provider, id: model || 'default', name: this.providerInfo(provider).name, inputModalities: ['text'] }
+    return selected as LlmResolvedModelInfo
   }
   async prepareCall(provider: string, model: string): Promise<PreparedAdapterCall> {
     return { model: await this.resolveModel(provider, model), stream: options => this.stream(options) }
@@ -282,7 +385,7 @@ export class CodeAgentsAdapter extends LlmAdapter {
       const executable = this.#executables[backend]
       if (executable === undefined) throw new Error(`code-agents: ${backend} CLI is not available`)
       let session!: BackendSession
-      session = new BackendSession(this.#ctx, backend, cwd, executable, () => { if (this.#agents.get(key)?.session === session) this.#agents.delete(key) })
+       session = new BackendSession(this.#ctx, backend, agent, cwd, executable, () => { if (this.#agents.get(key)?.session === session) this.#agents.delete(key) })
       state = { backend, cwd, session, queue: Promise.resolve() }
       this.#agents.set(key, state)
     }
@@ -291,7 +394,7 @@ export class CodeAgentsAdapter extends LlmAdapter {
     const previous = state.queue
     state.queue = new Promise(resolve => { release = resolve })
     await previous
-    try { yield* session.prompt(newestPrompt(options.messages), options.signal) } finally { release() }
+    try { yield* session.prompt(newestPrompt(options.messages), options.signal, options.model, options.reasoningEffort) } finally { release() }
   }
 
   async disposeAgent(agentId: string): Promise<void> {
