@@ -10,7 +10,7 @@ import { CodeAgentsAdapter, PROVIDER_IDS } from './runtime.ts'
 import { registerUsageRoute } from './usage.ts'
 
 export const name = 'llm-code-agents'
-export const inject = ['llm', 'agents', 'subprocess', 'agentPresets', 'approval']
+export const inject = ['llm', 'agents', 'subprocess', 'agentPresets', 'approval', 'webServer']
 
 export interface Config {
   codexPath?: string
